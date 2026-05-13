@@ -1,0 +1,9 @@
+{
+  "shared_triples": 457,
+  "agreement": 391,
+  "p_observed": 0.8556,
+  "p_expected": 0.7627,
+  "cohen_kappa": 0.3914,
+  "deepseek_valid_rate": 0.1882,
+  "gpt4o_valid_rate": 0.0788
+}
