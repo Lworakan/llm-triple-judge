@@ -40,7 +40,7 @@ PDF_TXT = OUT / "anemia_pdf_text.txt"
 LANG_CACHE = OUT / "triples_language_buckets.json"
 
 THAI_RE = re.compile(r"[฀-๿]")
-MODEL = "gpt-4o"
+MODEL = "gpt-4o"  # override with --model flag
 TEMP = 0.0
 SEED = 17
 
@@ -167,11 +167,11 @@ def build_user_prompt(pdf_text: str | None, triple: dict) -> str:
     )
 
 
-def judge_one(client, pdf_text: str | None, triple: dict) -> dict:
+def judge_one(client, pdf_text: str | None, triple: dict, model: str = MODEL) -> dict:
     user = build_user_prompt(pdf_text, triple)
     t0 = time.time()
     r = client.chat.completions.create(
-        model=MODEL,
+        model=model,
         messages=[
             {"role": "system", "content": JUDGE_SYSTEM},
             {"role": "user", "content": user},
@@ -221,16 +221,16 @@ def stratified_sample(ids: list[int], triples: list, n: int) -> list[int]:
     return sample[:n]
 
 
-def smoke_test(client, pdf_text: str | None, triples: list, en_ids: list) -> None:
+def smoke_test(client, pdf_text: str | None, triples: list, en_ids: list, model: str = MODEL) -> None:
     random.seed(SEED)
     sample = random.sample(en_ids, k=min(5, len(en_ids)))
     mode_tag = "evidence-only" if pdf_text is None else "with-pdf"
-    print(f"\n=== SMOKE: judging {len(sample)} English-bucket triples with {MODEL} [{mode_tag}] ===")
+    print(f"\n=== SMOKE: judging {len(sample)} English-bucket triples with {model} [{mode_tag}] ===")
     out = []
     total_in = total_out = total_cached = 0
     for tid in sample:
         t = triples[tid]
-        v = judge_one(client, pdf_text, t)
+        v = judge_one(client, pdf_text, t, model)
         v["_triple_id"] = tid
         out.append(v)
         m = v["_meta"]
@@ -259,15 +259,17 @@ def run_full(
     ids: list,
     bucket: str,
     sample_n: int | None,
+    model: str = MODEL,
 ) -> list[dict]:
     import traceback
 
+    pdf_tag = "pdf" if pdf_text else "nopdf"
     if sample_n and sample_n < len(ids):
         ids = stratified_sample(ids, triples, sample_n)
         print(f"stratified sample: {len(ids)} triples (from {bucket} bucket, seed={SEED})")
-        suffix = f"{bucket}_gpt4o_n{len(ids)}"
+        suffix = f"{bucket}_gpt4o_{pdf_tag}_n{len(ids)}"
     else:
-        suffix = f"{bucket}_gpt4o"
+        suffix = f"{bucket}_gpt4o_{pdf_tag}"
 
     out_path = OUT / f"judge_full_{suffix}.json"
     progress_path = OUT / f"judge_full_{suffix}.progress.json"
@@ -287,7 +289,7 @@ def run_full(
         if str(tid) in done:
             continue
         try:
-            v = judge_one(client, pdf_text, triples[tid])
+            v = judge_one(client, pdf_text, triples[tid], model)
         except Exception as e:
             n_errors += 1
             with err_log.open("a") as f:
@@ -319,7 +321,7 @@ def run_full(
     return results
 
 
-def compute_kappa(gpt4o_results: list[dict], bucket: str) -> None:
+def compute_kappa(gpt4o_results: list[dict], bucket: str, pdf_tag: str = "nopdf") -> None:
     """Cohen κ on overall_valid between GPT-4o and DeepSeek for shared triple IDs."""
     ds_path = OUT / f"judge_full_{bucket}.json"
     if not ds_path.exists():
@@ -354,7 +356,7 @@ def compute_kappa(gpt4o_results: list[dict], bucket: str) -> None:
         else "near-perfect (≥0.8)"
     )
     print(f"  interpretation : {interp}")
-    kappa_path = OUT / f"kappa_deepseek_gpt4o_{bucket}.json"
+    kappa_path = OUT / f"kappa_deepseek_gpt4o_{bucket}_{pdf_tag}.json"
     kappa_path.write_text(json.dumps({
         "shared_triples": len(shared),
         "agreement": agree,
@@ -373,6 +375,11 @@ def main():
     ap.add_argument("--bucket", choices=["en", "th"])
     ap.add_argument("--sample", type=int, default=None,
                     help="Stratified sample size (default: all). Use 100 for cross-judge κ.")
+    ap.add_argument("--model", default="gpt-4o",
+                    help="OpenAI model (default: gpt-4o). Use gpt-4o-mini for Tier-1 keys with full PDF.")
+    ap.add_argument("--max-pdf-chars", type=int, default=None,
+                    help="Truncate PDF body to this many chars (e.g. 100000 ≈ 25k tokens). "
+                         "Lets gpt-4o run within 30k TPM limit.")
     ap.add_argument("--no-pdf", action="store_true",
                     help="Omit full PDF from prompt (~5k tokens/call vs ~113k). "
                          "Required for low-tier API keys (TPM limit 30k).")
@@ -390,21 +397,28 @@ def main():
         classify_by_language()
         return
 
-    pdf_text = None if args.no_pdf else extract_pdf()
+    if args.no_pdf:
+        pdf_text = None
+    else:
+        pdf_text = extract_pdf()
+        if args.max_pdf_chars:
+            pdf_text = pdf_text[: args.max_pdf_chars]
+            print(f"[truncated PDF to {args.max_pdf_chars:,} chars (~{args.max_pdf_chars//4:,} tokens))")
     buckets = classify_by_language()
 
     if args.mode == "smoke":
         client = make_client()
-        smoke_test(client, pdf_text, triples, buckets["en"])
+        smoke_test(client, pdf_text, triples, buckets["en"], args.model)
         return
 
     if args.mode == "run":
         if not args.bucket:
             sys.exit("--bucket en|th required for --mode run")
         client = make_client()
-        results = run_full(client, pdf_text, triples, buckets[args.bucket], args.bucket, args.sample)
+        pdf_tag = "nopdf" if args.no_pdf else "pdf"
+        results = run_full(client, pdf_text, triples, buckets[args.bucket], args.bucket, args.sample, args.model)
         if args.kappa:
-            compute_kappa(results, args.bucket)
+            compute_kappa(results, args.bucket, pdf_tag)
 
 
 if __name__ == "__main__":
